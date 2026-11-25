@@ -69,7 +69,8 @@ services:
     image: nginx:1.27-alpine
     container_name: llm-nginx
     ports:
-      - "8000:8000"
+      # IPv4 에만 연다: 호스트 주소 없이 열면 IPv6 로도 듣고, 도커의 포트 중계가 IPv6 연결의 주소를 게이트웨이의 사설 주소로 바꿔 바깥 요청이 사설로 판정된다
+      - "0.0.0.0:8000:8000"
     volumes:
       # nginx 는 git 밖의 활성 디렉토리만 읽는다(서버에만 있다): nginx.conf(본 설정 사본) + upstream.conf(활성 자리).
       - ./deploy/active:/etc/nginx:ro
