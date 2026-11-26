@@ -2,7 +2,7 @@
 
 서버 로그(stdout)에 항상 남기고, 같은 라인을 Redis Stream(XADD)으로도 전송해
 중앙 수집이 가능하게 한다. **전송 실패는 요청 처리를 절대 방해하지 않는다**
-(짧은 타임아웃 + 30초 백오프 + 예외 전량 흡수). requestId는 backend가 발행한다.
+(짧은 타임아웃 + 30초 백오프 + 예외 전량 흡수). requestId 는 머리글 `X-Request-Id` 가 정본이다(정하는 차례 = `request_id.py`).
 """
 import logging
 import os

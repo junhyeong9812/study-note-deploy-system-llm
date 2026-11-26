@@ -81,6 +81,6 @@ wrapper/
 
 ## D9. 로깅 (정본 = 프로젝트 루트 docs/logging.md)
 
-- 포맷 `requestId:server-name:message` — requestId는 **backend가 발행**, wrapper는 필수 입력으로 받아 기록만 한다(`/rewrite` 입력 계약에 `request_id` 포함).
+- 포맷 `requestId:server-name:message` — requestId 자리는 요청의 추적의 ID 다. 머리글 `X-Request-Id`가 꼴(`[A-Za-z0-9_-]{1,64}`)에 맞으면 그 값, 아니면 본문 `request_id`(입력 계약에 그대로 필수 — 옛 backend 호환)가 꼴에 맞을 때 그 값, 둘 다 아니면 wrapper 가 16진수 32자를 만든다. 어긋나면 `request id mismatch: header=… body=…` 경고 한 줄(`app/request_id.py`, README "로그와 요청 ID").
 - 이중 기록: stdout(항상) + Redis Stream `XADD`(env `LOG_REDIS_URL` 설정 시 — 실패 무해: 0.3s 타임아웃·30s 백오프·예외 전량 흡수).
 - 성공도 기록한다 — `[구현 검증]` 이연 항목(세마포어·타임아웃·재시도율)의 실측 데이터가 이 로그다.
