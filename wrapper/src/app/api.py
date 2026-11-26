@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fastapi.responses import StreamingResponse
 
 from app.domain.envelope import SuccessEnvelope, fail, ok
-from app.logger import log
+from app.logger import log, log_and_send_in_background
 from app.request_id import resolve_trace_id
 from app.usecase import chat, rewrite
 from app.validate import SchemaViolation
@@ -20,11 +20,11 @@ from app.validate import SchemaViolation
 router = APIRouter()
 
 
-async def trace_id_of(request: Request, body_request_id: str) -> str:
+def trace_id_of(request: Request, body_request_id: str) -> str:
     """그 요청의 추적의 ID 를 정하고, 머리글과 본문이 어긋나면 경고 한 줄을 그 요청의 첫 줄로 남긴다."""
     trace_id, warning = resolve_trace_id(request.headers.get("x-request-id"), body_request_id)
     if warning is not None:
-        await log(trace_id, warning, "warning")
+        log_and_send_in_background(trace_id, warning, "warning")   # 요청이 Redis 를 기다리지 않는다
     return trace_id
 
 
@@ -37,7 +37,7 @@ class RewriteIn(BaseModel):
 
 @router.post("/rewrite", response_model=SuccessEnvelope)
 async def post_rewrite(body: RewriteIn, request: Request):
-    trace_id = await trace_id_of(request, body.request_id)
+    trace_id = trace_id_of(request, body.request_id)
     state = request.app.state
     started = time.monotonic()
 
@@ -160,7 +160,7 @@ async def post_chat(body: ChatIn, request: Request):
     """채팅 스트리밍 — 두 형식.
     Accept: application/x-ndjson → 이벤트 줄(queued·start·token·error·done), 포화면 줄을 세운다.
     그 외 → text/plain 청크(봉투 없음), 포화면 즉시 503 봉투(구 계약)."""
-    trace_id = await trace_id_of(request, body.request_id)
+    trace_id = trace_id_of(request, body.request_id)
     state = request.app.state
     if NDJSON in request.headers.get("accept", ""):
         return StreamingResponse(
