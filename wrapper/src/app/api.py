@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fastapi.responses import StreamingResponse
 
 from app.domain.envelope import SuccessEnvelope, fail, ok
-from app.logger import log, log_and_send_in_background
+from app.logger import log, write_server_log
 from app.request_id import resolve_trace_id
 from app.usecase import chat, rewrite
 from app.validate import SchemaViolation
@@ -24,7 +24,7 @@ def trace_id_of(request: Request, body_request_id: str) -> str:
     """그 요청의 추적의 ID 를 정하고, 머리글과 본문이 어긋나면 경고 한 줄을 그 요청의 첫 줄로 남긴다."""
     trace_id, warning = resolve_trace_id(request.headers.get("x-request-id"), body_request_id)
     if warning is not None:
-        log_and_send_in_background(trace_id, warning, "warning")   # 요청이 Redis 를 기다리지 않는다
+        write_server_log(trace_id, warning, "warning")   # 서버 로그에만 — Redis 를 기다리거나 전송의 줄을 늘리지 않게
     return trace_id
 
 
