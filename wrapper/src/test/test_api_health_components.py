@@ -150,6 +150,23 @@ def test_응답은_받았으나_쓸_수_없으면_DOWN_이고_took_ms_는_정수
     assert LEAK_MARK not in response.text
 
 
+NESTING_DEPTH = 100_000      # 재귀 한도(기본 1000)를 확실히 넘는 깊이
+
+
+@pytest.mark.parametrize("content", [
+    b"[" * NESTING_DEPTH + b"]" * NESTING_DEPTH,
+    b'{"models": ' + b"[" * NESTING_DEPTH + b"]" * NESTING_DEPTH + b"}",
+], ids=["top_level", "inside_models"])
+@respx.mock
+def test_깊이_중첩된_JSON_도_500_이_아니라_503_과_invalid_response_다(client, content):
+    # 해석이 RecursionError 를 낸다 — 형식 이상은 503 이라는 계약(L4)에 맞춘다
+    respx.get(f"{OLLAMA}/api/tags").mock(return_value=httpx.Response(200, content=content))
+    response = client.get("/health")
+    ollama = assert_top_level_unchanged(response, 503, "ollama_unreachable")
+    assert ollama["status"] == "DOWN" and ollama["detail"] == "invalid_response"
+    assert type(ollama["took_ms"]) is int and ollama["took_ms"] >= 0
+
+
 @pytest.mark.parametrize("payload", [[], None, "text", 3], ids=["list", "null", "text", "number"])
 @respx.mock
 def test_JSON_의_맨_위가_객체가_아니어도_500_이_아니라_503_과_invalid_response_다(client, payload):

@@ -216,7 +216,7 @@ async def health(request: Request):
         model_names = [model["name"] for model in tags.get("models", [])]
         if not all(isinstance(name, str) for name in model_names):
             raise TypeError("model name is not text")
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, RecursionError):   # RecursionError = 깊이 중첩된 JSON
         await log("health", "ollama unreachable or invalid response", "warning")
         return ollama_unreachable(state.model, took_ms, "invalid_response")
     model_present = any(
