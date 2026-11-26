@@ -1,20 +1,21 @@
-"""머리글과 본문이 어긋날 때의 경고 한 줄 — Redis 로 보내는 것이 요청의 진행을 붙잡지 않는다.
+"""머리글과 본문이 어긋날 때의 경고 한 줄 — 서버 로그(stdout)에만 남고 Redis 로는 보내지 않는다.
 
-경고 줄은 그 요청의 stdout 첫 줄로 바로 남고, Redis 로 보내는 것은 뒤에서 한다:
-보내기가 끝나지 않아도 응답 · 스트림의 첫 바이트 · busy 판정 · 대기열 진입이 나온다.
-풀어 주면 그 줄이 Redis 에 한 번 닿고, 보내기가 실패해도 요청은 그대로 끝나며 아무것도 남지 않는다.
+경고는 배포 순서가 어긋났거나 이상한 호출이 있을 때만 나는 진단 줄이다. 그 요청의 다른 줄은 이미
+추적의 ID 로 Redis 에 간다. 그래서 경고는 Redis 로 가는 길(기다림 · 줄 서기 · 순서 · 종료 지연)을 타지 않는다:
+- 경고 줄은 그 요청의 stdout 첫 줄 · WARNING · 한 번이고, Redis 쪽은 그 줄을 한 번도 받지 않는다.
+- Redis 로 보내는 호출 수는 어긋난 요청과 어긋나지 않은 요청이 같다. 다른 줄은 지금처럼 Redis 로 간다.
+- Redis 쪽이 모든 줄을 붙잡아도 채팅의 첫 바이트가 나온다(첫 바이트 앞에 Redis 를 기다리는 줄이 없다).
+- 뒤에서 도는 일(태스크)을 만들지 않는다.
 
 실제 uvicorn 에 소켓으로 붙는다 — 첫 바이트가 언제 나오는지는 서버를 거쳐야 보인다.
-Redis 쪽은 `app.logger._sink`(Redis 로 보내는 유일한 길)를 가짜로 바꿔 끼운다. 가짜는 경고 줄의
-보내기를 테스트가 풀어 줄 때까지 끝내지 않는다(시간이 아니라 future 로 붙잡는다)."""
+Redis 쪽은 `app.logger._sink`(Redis 로 보내는 유일한 길)를 가짜로 바꿔 끼운다."""
 import asyncio
-import gc
 import json
 import logging
+import re
 import socket
 import threading
 import time
-import weakref
 from pathlib import Path
 
 import httpx
@@ -32,46 +33,40 @@ GOOD = ('{"intent":"LSM 트리 검색","keywords":["LSM-Tree"],'
         '"expanded":["Log-Structured Merge"],"filters":{"topic":"cs","doc_kind":"summary"}}')
 HEADER_ID = "trace-h1"
 BODY_ID = "body-b1"
-WARNING_LINE = f"{HEADER_ID}:{SERVER_NAME}:request id mismatch: header=ok body={BODY_ID}"
+SAME_ID = "trace-same"
+WARNING_TEXT = "request id mismatch"
+WARNING_LINE = f"{HEADER_ID}:{SERVER_NAME}:{WARNING_TEXT}: header=ok body={BODY_ID}"
+HOLD_CONTENT = "hold"                    # 이 내용의 채팅은 첫 토큰 뒤 끝나지 않는다(슬롯을 붙잡는 용도)
 SOURCE_ROOT = Path(app_package.__file__).resolve().parents[1]   # wrapper/src — app 과 test 의 코드
 GUARD_SECONDS = 5.0      # 실패했을 때 멈춰 서지 않게 하는 상한일 뿐 — 판정은 이벤트로 한다
 
 
-class HoldingSink:
-    """`_RedisSink` 자리의 가짜. 경고 줄은 풀어 줄 때까지(또는 영영) 끝내지 않는다. 다른 줄은 바로 받는다."""
+class RecordingSink:
+    """`_RedisSink` 자리의 가짜. 받은 줄을 모두 적는다. hold_all 이면 풀어 줄 때까지 어떤 줄도 끝내지 않는다."""
 
-    def __init__(self, raise_on_warning: bool = False):
-        self.raise_on_warning = raise_on_warning
+    def __init__(self, hold_all: bool = False):
+        self.hold_all = hold_all
         self.lock = threading.Lock()
+        self.calls: list[tuple[str, str]] = []
         self.held: list[tuple[asyncio.AbstractEventLoop, asyncio.Future]] = []
-        self.delivered: list[tuple[str, str]] = []
-        self.raised = 0
         self.released = False
 
-    @staticmethod
-    def is_warning(line: str) -> bool:
-        return "request id mismatch" in line
-
     async def send(self, level: str, line: str) -> None:
-        if self.is_warning(line):
-            if self.raise_on_warning:
-                with self.lock:
-                    self.raised += 1
-                raise ConnectionError("redis down")
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            with self.lock:
-                if self.released:
-                    future.set_result(None)
-                else:
-                    self.held.append((loop, future))
-            await future
         with self.lock:
-            self.delivered.append((level, line))
+            self.calls.append((level, line))
+        if not self.hold_all:
+            return
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        with self.lock:
+            if self.released:
+                return
+            self.held.append((loop, future))
+        await future
 
-    def held_count(self) -> int:
+    def lines(self) -> list[str]:
         with self.lock:
-            return len(self.held)
+            return [line for _, line in self.calls]
 
     def release_all(self) -> None:
         with self.lock:
@@ -80,46 +75,39 @@ class HoldingSink:
         for loop, future in held:
             loop.call_soon_threadsafe(lambda target=future: target.done() or target.set_result(None))
 
-    def delivered_lines(self) -> list[str]:
-        with self.lock:
-            return [line for _, line in self.delivered]
-
 
 class TaskWatcher:
-    """서버 루프에서 만들어지는 태스크 가운데 코루틴이 wrapper/src 의 코드인 것을 약한 참조로 모은다."""
+    """서버 루프에서 만들어지는 태스크 가운데 코루틴이 wrapper/src 의 코드인 것을 센다."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.tasks: list[weakref.ref] = []
+        self.created = 0
         self.loop: asyncio.AbstractEventLoop | None = None
 
     def install(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
 
         def factory(event_loop, coroutine, **keyword_arguments):
-            task = asyncio.Task(coroutine, loop=event_loop, **keyword_arguments)
-            code = getattr(coroutine, "cr_code", None) or getattr(coroutine, "ag_code", None)
+            code = getattr(coroutine, "cr_code", None)
             if code is not None and Path(code.co_filename).resolve().is_relative_to(SOURCE_ROOT):
                 with self.lock:
-                    self.tasks.append(weakref.ref(task))
-            return task
+                    self.created += 1
+            return asyncio.Task(coroutine, loop=event_loop, **keyword_arguments)
 
         loop.set_task_factory(factory)
 
     def count(self) -> int:
         with self.lock:
-            return len(self.tasks)
-
-    def alive(self) -> list[asyncio.Task]:
-        gc.collect()
-        with self.lock:
-            return [task for task in (reference() for reference in self.tasks) if task is not None]
+            return self.created
 
 
 def ollama_response(request: httpx.Request) -> httpx.Response:
-    """rewrite(stream=False)에는 바로 답을, 채팅(stream=True)에는 첫 토큰 뒤 한참 멈추는 스트림을."""
-    if json.loads(request.content).get("stream") is False:
+    """rewrite(stream=False)에는 바로 답을. 채팅은 "a" 한 토큰 뒤 끝 — 내용이 hold 면 첫 토큰 뒤 한참 멈춘다."""
+    body = json.loads(request.content)
+    if body.get("stream") is False:
         return httpx.Response(200, json={"message": {"content": GOOD}})
+    if body["messages"][-1]["content"] != HOLD_CONTENT:
+        return httpx.Response(200, content=b'{"message":{"content":"a"}}\n{"done":true}\n')
 
     async def never_ending():
         yield b'{"message":{"content":"a"}}\n'
@@ -128,38 +116,34 @@ def ollama_response(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, content=never_ending())
 
 
-def start_server(monkeypatch, sink: HoldingSink):
-    monkeypatch.setattr(logger_module, "_sink", sink)
-    watcher = TaskWatcher()
-
-    async def watched_app(scope, receive, send):
-        if scope["type"] == "lifespan" and watcher.loop is None:
-            watcher.install(asyncio.get_running_loop())
-        await app(scope, receive, send)
-
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    port = listener.getsockname()[1]
-    listener.close()
-    server = uvicorn.Server(uvicorn.Config(watched_app, host="127.0.0.1", port=port, log_level="warning",
-                                           timeout_graceful_shutdown=1))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.time() + GUARD_SECONDS
-    while not server.started and time.time() < deadline:
-        time.sleep(0.02)
-    assert server.started
-    return port, server, thread, watcher
-
-
 @pytest.fixture
 def live(monkeypatch, caplog):
+    """launch(sink) → (port, watcher). 끝나면 연결을 닫고 붙잡힌 줄을 풀고 서버를 끈다."""
     caplog.set_level(logging.INFO)
     servers = []
     connections: list[socket.socket] = []
 
-    def launch(sink: HoldingSink):
-        port, server, thread, watcher = start_server(monkeypatch, sink)
+    def launch(sink: RecordingSink):
+        monkeypatch.setattr(logger_module, "_sink", sink)
+        watcher = TaskWatcher()
+
+        async def watched_app(scope, receive, send):
+            if scope["type"] == "lifespan" and watcher.loop is None:
+                watcher.install(asyncio.get_running_loop())
+            await app(scope, receive, send)
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.close()
+        server = uvicorn.Server(uvicorn.Config(watched_app, host="127.0.0.1", port=port, log_level="warning",
+                                               timeout_graceful_shutdown=1))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.time() + GUARD_SECONDS
+        while not server.started and time.time() < deadline:
+            time.sleep(0.02)
+        assert server.started
         servers.append((server, thread, sink))
         return port, watcher
 
@@ -195,12 +179,18 @@ def read_until(connection: socket.socket, marker: bytes, received: bytes = b"") 
     return received
 
 
+def read_head(connection: socket.socket) -> tuple[int, bytes, bytes]:
+    head, _, rest = read_until(connection, b"\r\n\r\n").partition(b"\r\n\r\n")
+    return int(head.split(b" ", 2)[1]), head, rest
+
+
 def read_full_response(connection: socket.socket) -> tuple[int, bytes]:
-    received = read_until(connection, b"\r\n\r\n")
-    head, _, rest = received.partition(b"\r\n\r\n")
-    status = int(head.split(b" ", 2)[1])
-    length = next(int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")[1:]
-                  if line.lower().startswith(b"content-length:"))
+    """Content-Length 본문이면 그 길이만큼, chunked 면 마지막 조각(0)까지 읽는다."""
+    status, head, rest = read_head(connection)
+    length_lines = [line for line in head.split(b"\r\n")[1:] if line.lower().startswith(b"content-length:")]
+    if not length_lines:
+        return status, read_until(connection, b"0\r\n\r\n", rest)
+    length = int(length_lines[0].split(b":", 1)[1])
     while len(rest) < length:
         chunk = connection.recv(4096)
         assert chunk, f"본문이 다 오기 전에 닫혔다: {rest!r}"
@@ -209,17 +199,13 @@ def read_full_response(connection: socket.socket) -> tuple[int, bytes]:
 
 
 def read_first_body_bytes(connection: socket.socket, marker: bytes) -> tuple[int, bytes]:
-    received = read_until(connection, b"\r\n\r\n")
-    head, _, rest = received.partition(b"\r\n\r\n")
-    return int(head.split(b" ", 2)[1]), read_until(connection, marker, rest)
+    status, _, rest = read_head(connection)
+    return status, read_until(connection, marker, rest)
 
 
-def stdout_lines(caplog) -> list[str]:
-    return [record.getMessage() for record in caplog.records if record.name == "wrapper"]
-
-
-def lines_of(caplog, trace_id: str) -> list[str]:
-    return [line for line in stdout_lines(caplog) if line.startswith(f"{trace_id}:")]
+def stdout_lines_of(caplog, trace_id: str) -> list[tuple[str, str]]:
+    return [(record.levelname, record.getMessage()) for record in caplog.records
+            if record.name == "wrapper" and record.getMessage().startswith(f"{trace_id}:")]
 
 
 def wait_for(condition) -> bool:
@@ -231,160 +217,128 @@ def wait_for(condition) -> bool:
     return False
 
 
-def chat_body(request_id: str) -> dict:
-    return {"request_id": request_id, "messages": [{"role": "user", "content": "hi"}]}
+def chat_body(request_id: str, content: str = "hi") -> dict:
+    return {"request_id": request_id, "messages": [{"role": "user", "content": content}]}
 
 
 MISMATCHED = {"X-Request-Id": HEADER_ID}
+SAME = {"X-Request-Id": SAME_ID}
 NDJSON = {"Accept": "application/x-ndjson"}
+
+_settle_counter = 0
+
+
+def settle(connections, port: int, sink: RecordingSink) -> None:
+    """서버 루프가 앞의 요청들 뒤로 몇 바퀴 돌게 한다 — 새 요청 하나를 끝까지 보내고 그 줄이 sink 에 닿을 때까지."""
+    global _settle_counter
+    _settle_counter += 1
+    settle_id = f"settle-{_settle_counter}"
+    connection = send_request(connections, port, "/rewrite", {"request_id": settle_id, "query": "q"},
+                              {"X-Request-Id": settle_id})
+    status, _ = read_full_response(connection)
+    assert status in (200, 503)                                          # 슬롯이 차 있으면 busy — 그 줄도 sink 로 간다
+    assert wait_for(lambda: any(line.startswith(f"{settle_id}:") for line in sink.lines()))
 
 
 def saturate(connections, port: int) -> None:
-    """생성 슬롯 둘을 머리글 없는(경고 없는) 채팅으로 채운다."""
+    """생성 슬롯 둘을 끝나지 않는 채팅(머리글 없음 · 경고 없음)으로 채운다."""
     for holder_id in ("hold-1", "hold-2"):
-        holder = send_request(connections, port, "/chat", chat_body(holder_id), NDJSON)
+        holder = send_request(connections, port, "/chat", chat_body(holder_id, HOLD_CONTENT), NDJSON)
         read_first_body_bytes(holder, b'"token"')
 
 
-# --- 1 · 3: 보내기가 붙잡혀도 응답 · 첫 바이트가 나오고, 풀면 Redis 에 한 번 닿는다 --------------------
-
-def reach_first_output(connections, port: int, path_kind: str) -> None:
-    if path_kind == "rewrite":
-        connection = send_request(connections, port, "/rewrite", {"request_id": BODY_ID, "query": "q"}, MISMATCHED)
-        status, body = read_full_response(connection)
-        assert status == 200 and json.loads(body)["success"] is True
-    elif path_kind == "chat_text":
-        connection = send_request(connections, port, "/chat", chat_body(BODY_ID), MISMATCHED)
-        status, received = read_first_body_bytes(connection, b"\r\na\r\n")      # 첫 조각 "a"
-        assert status == 200
+def run_to_end(connections, port: int, path_kind: str, headers: dict, body_id: str) -> int:
+    """요청 하나를 응답 끝까지 보내고 상태 코드를 돌려준다."""
+    if path_kind.startswith("rewrite"):
+        connection = send_request(connections, port, "/rewrite", {"request_id": body_id, "query": "q"}, headers)
+    elif path_kind.startswith("chat_text"):
+        connection = send_request(connections, port, "/chat", chat_body(body_id), headers)
     else:
-        connection = send_request(connections, port, "/chat", chat_body(BODY_ID), {**MISMATCHED, **NDJSON})
-        status, received = read_first_body_bytes(connection, b'{"type": "start"}')
-        assert status == 200
+        connection = send_request(connections, port, "/chat", chat_body(body_id), {**headers, **NDJSON})
+    status, _ = read_full_response(connection)
+    return status
 
 
-@pytest.mark.parametrize("path_kind", ["rewrite", "chat_text", "chat_ndjson"])
-def test_경고의_Redis_보내기가_붙잡혀_있어도_응답과_첫_바이트가_나오고_stdout_첫_줄은_이미_경고다(live, caplog, path_kind):
+# --- 1: 경고 줄은 stdout 에만 — Redis 쪽은 받지 않고, 그 요청의 다른 줄은 받는다 ------------------------
+
+@pytest.mark.parametrize("path_kind, other_lines", [
+    ("rewrite", ["rewrite ok "]),
+    ("chat_text", ["chat ok tokens~1"]),
+    ("chat_ndjson", ["chat ok tokens~1"]),
+])
+def test_어긋난_요청의_경고_줄은_stdout_첫_줄로만_남고_Redis_로는_가지_않는다(live, caplog, path_kind, other_lines):
     launch, connections = live
-    sink = HoldingSink()
+    sink = RecordingSink()
     port, _ = launch(sink)
 
-    reach_first_output(connections, port, path_kind)
+    assert run_to_end(connections, port, path_kind, MISMATCHED, BODY_ID) == 200
+    settle(connections, port, sink)
 
-    assert lines_of(caplog, HEADER_ID)[0] == WARNING_LINE             # stdout 에는 바로, 그 요청의 첫 줄로
-    assert wait_for(lambda: sink.held_count() == 1)                   # 보내기는 뒤에서 시작해 붙잡혀 있다
-    assert WARNING_LINE not in sink.delivered_lines()
+    stdout = stdout_lines_of(caplog, HEADER_ID)
+    assert stdout[0] == ("WARNING", WARNING_LINE)
+    assert [line for _, line in stdout].count(WARNING_LINE) == 1
+    assert [line for line in sink.lines() if WARNING_TEXT in line] == []          # Redis 로는 한 번도 가지 않는다
+    sent_lines = [line for line in sink.lines() if line.startswith(f"{HEADER_ID}:")]
+    assert sent_lines == [line for _, line in stdout[1:]]                       # 다른 줄은 추적의 ID 로 그대로 간다
+    prefix = f"{HEADER_ID}:{SERVER_NAME}:"
+    assert len(sent_lines) == len(other_lines)
+    for line, expected_start in zip(sent_lines, other_lines):
+        assert line.startswith(prefix + expected_start), line
 
 
-@pytest.mark.parametrize("path_kind", ["rewrite", "chat_text", "chat_ndjson"])
-def test_붙잡힌_경고를_풀면_stdout_의_그_줄이_Redis_에_한_번_닿는다(live, caplog, path_kind):
+# --- 2: Redis 쪽이 모든 줄을 붙잡아도 채팅의 첫 바이트가 나오고, 경고가 호출을 더하지 않는다 ----------------
+
+@pytest.mark.parametrize("path_kind, marker", [
+    ("chat_text", b"\r\na\r\n"),
+    ("chat_ndjson", b'{"type": "start"}'),
+])
+def test_Redis_쪽이_모든_줄을_붙잡아도_어긋난_채팅의_첫_바이트가_나온다(live, caplog, path_kind, marker):
     launch, connections = live
-    sink = HoldingSink()
+    sink = RecordingSink(hold_all=True)
     port, _ = launch(sink)
-    reach_first_output(connections, port, path_kind)
-    assert wait_for(lambda: sink.held_count() == 1)
 
-    sink.release_all()
-
-    assert wait_for(lambda: WARNING_LINE in sink.delivered_lines()), "뒤로 미룬 경고 줄이 Redis 에 닿지 않았다"
-    time.sleep(0.05)                                                   # 두 번째로 닿는 줄이 있으면 보이게
-    assert sink.delivered_lines().count(WARNING_LINE) == 1
-    assert lines_of(caplog, HEADER_ID).count(WARNING_LINE) == 1         # stdout 에도 한 번
-    delivered_level = next(level for level, line in sink.delivered if line == WARNING_LINE)
-    assert delivered_level == "warning"
-
-
-# --- 2: busy 판정 · 대기열 진입이 경고의 보내기를 기다리지 않는다 -----------------------------------
-
-@pytest.mark.parametrize("path_kind", ["rewrite", "chat_text"])
-def test_경고의_보내기가_붙잡혀_있어도_busy_503_이_바로_나온다(live, caplog, path_kind):
-    launch, connections = live
-    sink = HoldingSink()
-    port, _ = launch(sink)
-    saturate(connections, port)
-
-    body = {"request_id": BODY_ID, "query": "q"} if path_kind == "rewrite" else chat_body(BODY_ID)
-    connection = send_request(connections, port, "/" + ("rewrite" if path_kind == "rewrite" else "chat"),
-                              body, MISMATCHED)
-    status, response_body = read_full_response(connection)
-
-    assert status == 503
-    assert json.loads(response_body) == {"success": False, "error": {"code": "busy", "retry_after": 2}}
-    assert lines_of(caplog, HEADER_ID)[0] == WARNING_LINE
-    assert wait_for(lambda: sink.held_count() == 1)
-
-
-def test_경고의_보내기가_붙잡혀_있어도_NDJSON_은_바로_줄을_선다(live, caplog):
-    launch, connections = live
-    sink = HoldingSink()
-    port, _ = launch(sink)
-    saturate(connections, port)
-
-    connection = send_request(connections, port, "/chat", chat_body(BODY_ID), {**MISMATCHED, **NDJSON})
-    status, _ = read_first_body_bytes(connection, b'"queued"')
+    headers = MISMATCHED if path_kind == "chat_text" else {**MISMATCHED, **NDJSON}
+    connection = send_request(connections, port, "/chat", chat_body(BODY_ID), headers)
+    status, _ = read_first_body_bytes(connection, marker)
 
     assert status == 200
-    assert lines_of(caplog, HEADER_ID)[0] == WARNING_LINE
-    assert wait_for(lambda: sink.held_count() == 1)
+    assert stdout_lines_of(caplog, HEADER_ID)[0] == ("WARNING", WARNING_LINE)
+    assert [line for line in sink.lines() if WARNING_TEXT in line] == []
 
 
-# --- 4: 보내기가 예외를 던져도 요청은 끝나고 아무 흔적도 남지 않는다 ----------------------------------
-
-@pytest.mark.parametrize("path_kind", ["rewrite", "chat_text", "chat_ndjson"])
-def test_경고의_보내기가_예외를_던져도_요청은_그대로_끝나고_흘린_예외가_없다(live, caplog, path_kind):
+@pytest.mark.parametrize("path_kind", ["rewrite_ok", "rewrite_busy", "chat_text_ok", "chat_text_busy", "chat_ndjson_ok"])
+def test_Redis_로_보내는_호출_수는_어긋난_요청과_같은_요청이_같다(live, path_kind):
     launch, connections = live
-    sink = HoldingSink(raise_on_warning=True)
-    port, watcher = launch(sink)
+    sink = RecordingSink()
+    port, _ = launch(sink)
+    if path_kind.endswith("busy"):
+        saturate(connections, port)
+    expected_status = 503 if path_kind.endswith("busy") else 200
 
-    reach_first_output(connections, port, path_kind)
-    for connection in connections:
-        connection.close()
-    connections.clear()
+    assert run_to_end(connections, port, path_kind, SAME, SAME_ID) == expected_status
+    assert run_to_end(connections, port, path_kind, MISMATCHED, BODY_ID) == expected_status
+    settle(connections, port, sink)
 
-    assert wait_for(lambda: sink.raised == 1)
-    assert lines_of(caplog, HEADER_ID)[0] == WARNING_LINE
-    assert wait_for(lambda: not [task for task in watcher.alive() if not task.done()])
-    gc.collect()                                                       # 꺼내 보지 않은 예외는 태스크가 사라질 때 기록된다
-    leaked = [record.getMessage() for record in caplog.records
-              if "never retrieved" in record.getMessage() or "Exception in callback" in record.getMessage()
-              or record.name == "asyncio" and record.levelno >= logging.ERROR]
-    assert leaked == []
+    same_calls = [line for line in sink.lines() if line.startswith(f"{SAME_ID}:")]
+    mismatched_calls = [line for line in sink.lines() if line.startswith(f"{HEADER_ID}:")]
+    assert same_calls, "어긋나지 않은 요청의 줄이 Redis 쪽에 하나도 없다"
+    assert len(mismatched_calls) == len(same_calls), (mismatched_calls, same_calls)
+    def message_kind(line: str) -> str:                                  # 걸린 시간(ms)만 빼고 같은 내용인가
+        return re.sub(r"\d+ms", "<ms>", line.split(":", 2)[2])
+    assert [message_kind(line) for line in mismatched_calls] == [message_kind(line) for line in same_calls]
 
 
-# --- 5 · 6: 어긋나지 않은 요청에는 뒤의 일이 없고, 끝난 뒤 남는 것이 없다 -------------------------------
+# --- 3: 어긋나든 아니든 뒤에서 도는 일이 생기지 않는다 ------------------------------------------------
 
-@pytest.mark.parametrize("headers", [{"X-Request-Id": BODY_ID}, {}], ids=["same", "absent"])
+@pytest.mark.parametrize("headers, body_id", [(MISMATCHED, BODY_ID), (SAME, SAME_ID), ({}, BODY_ID)],
+                         ids=["mismatched", "same", "absent"])
 @pytest.mark.parametrize("path_kind", ["rewrite", "chat_text"])
-def test_어긋나지_않은_요청에는_뒤에서_도는_일이_생기지_않는다(live, caplog, path_kind, headers):
+def test_요청이_wrapper_코드의_태스크를_새로_만들지_않는다(live, caplog, path_kind, headers, body_id):
     launch, connections = live
-    sink = HoldingSink()
+    sink = RecordingSink()
     port, watcher = launch(sink)
 
-    if path_kind == "rewrite":
-        connection = send_request(connections, port, "/rewrite", {"request_id": BODY_ID, "query": "q"}, headers)
-        status, _ = read_full_response(connection)
-        assert status == 200
-    else:
-        connection = send_request(connections, port, "/chat", chat_body(BODY_ID), headers)
-        status, _ = read_first_body_bytes(connection, b"\r\na\r\n")
-        assert status == 200
+    assert run_to_end(connections, port, path_kind, headers, body_id) == 200
+    settle(connections, port, sink)
 
-    assert [line for line in stdout_lines(caplog) if "request id mismatch" in line] == []
-    assert watcher.count() == 0, "어긋나지 않은 요청에서 wrapper 코드의 태스크가 만들어졌다"
-
-
-def test_어긋난_요청이_여럿_끝난_뒤_뒤에서_돌던_일이_남지_않는다(live, caplog):
-    launch, connections = live
-    sink = HoldingSink()
-    port, watcher = launch(sink)
-    request_count = 5
-
-    for _ in range(request_count):
-        connection = send_request(connections, port, "/rewrite", {"request_id": BODY_ID, "query": "q"}, MISMATCHED)
-        status, _ = read_full_response(connection)
-        assert status == 200
-    assert wait_for(lambda: sink.held_count() == request_count)
-    sink.release_all()
-    assert wait_for(lambda: sink.delivered_lines().count(WARNING_LINE) == request_count)
-
-    assert wait_for(lambda: watcher.alive() == []), f"끝난 뒤에도 남은 태스크: {watcher.alive()}"
+    assert watcher.count() == 0, "요청에서 wrapper 코드의 태스크가 만들어졌다"
