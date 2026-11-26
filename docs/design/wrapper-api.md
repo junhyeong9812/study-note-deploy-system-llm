@@ -19,7 +19,7 @@ backend ──HTTP──▶ wrapper :8000 (LAN 노출 유일)
 | 경로 | 역할 | 타임아웃 | 출력 스키마 |
 |---|---|---|---|
 | `POST /rewrite` | 검색어 → 구조화 질의. thinking 비활성(**API `think:false`** — 프롬프트 `/no_think` 소프트 스위치는 ollama 템플릿이 무시, 실측) + `num_predict` 상한(폭주 가드레일) | **총예산** 5s (재시도 포함) | `{intent, keywords[], expanded[], filters{topic?, doc_kind?}}` |
-| `GET /health` | ollama `/api/tags` 도달 + 모델 존재 확인 | 2s | `{status, model}` |
+| `GET /health` | ollama `/api/tags` 도달 + 모델 존재 확인 | 2s | `{status, model, components: {ollama: {status, took_ms, detail?}}}` |
 
 - 입력: `/rewrite {query}`(≤300자, 계약 밖 필드 거부) — 프롬프트 조립은 전부 wrapper(`domain/prompt.py`).
 - **응답 봉투(정규화 — #7)**: 업무 응답은 전부 `{"success": true, "data": {...}}` / `{"success": false, "error": {"code", "detail"?, "retry_after"?}}` — backend는 `success` 플래그 하나로 분기한다. `/health`는 docker healthcheck 계약이라 봉투 제외.

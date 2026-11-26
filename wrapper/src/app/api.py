@@ -187,23 +187,47 @@ async def post_chat(body: ChatIn, request: Request):
     return StreamingResponse(token_stream(), media_type="text/plain; charset=utf-8")
 
 
+def ollama_unreachable(model: str, took_ms: int | None, detail: str) -> JSONResponse:
+    return JSONResponse({"status": "ollama_unreachable", "model": model,
+                         "components": {"ollama": {"status": "DOWN", "took_ms": took_ms, "detail": detail}}},
+                        status_code=503)
+
+
 @router.get("/health")
 async def health(request: Request):
+    """Ollama 를 한 번 확인한다. 최상위 status · model · 상태 코드는 Docker healthcheck · 감시 · 배포가 읽는다.
+    components.ollama 의 detail 은 고정 낱말뿐 — 예외의 글 · 주소 · 응답의 내용을 싣지 않는다."""
     state = request.app.state
+    started = time.monotonic()
     try:
         response = await state.client.get("/api/tags", timeout=2)
+    except httpx.TimeoutException:
+        await log("health", "ollama unreachable or invalid response", "warning")
+        return ollama_unreachable(state.model, None, "timeout")
+    except httpx.HTTPError:                              # 응답을 받지 못한 전송 오류
+        await log("health", "ollama unreachable or invalid response", "warning")
+        return ollama_unreachable(state.model, None, "unreachable")
+    took_ms = int((time.monotonic() - started) * 1000)   # 응답을 받은 때 — 아래가 실패해도 정수
+    try:
         response.raise_for_status()
-        model_names = [model["name"] for model in response.json().get("models", [])]
-        model_present = any(
-            name == state.model or name.startswith(state.model + ":")
-            for name in model_names
-        )
-        if not model_present:
-            await log("health", f"model missing: {state.model}", "warning")
-            return JSONResponse({"status": "model_missing", "model": state.model},
-                                status_code=503)
-        return {"status": "ok", "model": state.model}
+        tags = response.json()
+        if not isinstance(tags, dict):                   # 맨 위가 객체가 아니면 .get 이 없다
+            raise TypeError("tags is not an object")
+        model_names = [model["name"] for model in tags.get("models", [])]
+        if not all(isinstance(name, str) for name in model_names):
+            raise TypeError("model name is not text")
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         await log("health", "ollama unreachable or invalid response", "warning")
-        return JSONResponse({"status": "ollama_unreachable", "model": state.model},
+        return ollama_unreachable(state.model, took_ms, "invalid_response")
+    model_present = any(
+        name == state.model or name.startswith(state.model + ":")
+        for name in model_names
+    )
+    if not model_present:
+        await log("health", f"model missing: {state.model}", "warning")
+        return JSONResponse({"status": "model_missing", "model": state.model,
+                             "components": {"ollama": {"status": "UP", "took_ms": took_ms,
+                                                       "detail": "model_missing"}}},
                             status_code=503)
+    return {"status": "ok", "model": state.model,
+            "components": {"ollama": {"status": "UP", "took_ms": took_ms}}}
