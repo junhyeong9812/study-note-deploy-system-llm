@@ -39,6 +39,17 @@ backend ──HTTP──▶ nginx :8000 ──▶ wrapper(blue 또는 green)   (
 { "success": false, "error": { "code": "busy", "retry_after": 2 } }
 ```
 
+`GET /health` 의 본문은 `{status, model, components}` 다. 최상위 `status`(`ok` · `model_missing` · `ollama_unreachable`)와 `model`, 상태 코드(정상만 200, 그 밖은 503)는 Docker healthcheck · 알림 서버의 감시 · 배포의 헬스 확인이 읽는 그대로다. `components.ollama` 는 의존(Ollama `/api/tags` 한 번, 기한 2초)의 칸이다:
+
+```jsonc
+{ "status": "ok", "model": "qwen3:8b",
+  "components": { "ollama": { "status": "UP", "took_ms": 12 } } }
+```
+
+- `status` 는 `UP` · `DOWN`. `took_ms` 는 그 확인의 걸린 시간(단조 시계 · 정수 ms)이고, 응답을 받지 못했으면 `null`.
+- `detail` 은 정상일 때 없고, 고정 낱말 넷 가운데 하나다: `model_missing`(답했으나 모델 없음) · `timeout`(시간 초과) · `unreachable`(그 밖의 전송 오류 — 응답 없음) · `invalid_response`(4xx · 5xx · 깨진 JSON · 예상 밖의 꼴 — 응답은 받았으므로 `took_ms` 는 정수). 예외의 글 · 주소 · 응답의 내용은 싣지 않는다.
+- 모델 없음은 `UP`(연결됨)이고 최상위 `status` 가 `model_missing` 이다.
+
 ## 실행
 
 ```bash
