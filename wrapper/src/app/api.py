@@ -12,22 +12,32 @@ from pydantic import BaseModel, ConfigDict, Field
 from fastapi.responses import StreamingResponse
 
 from app.domain.envelope import SuccessEnvelope, fail, ok
-from app.logger import log
+from app.logger import log, write_server_log
+from app.request_id import resolve_trace_id
 from app.usecase import chat, rewrite
 from app.validate import SchemaViolation
 
 router = APIRouter()
 
 
+def trace_id_of(request: Request, body_request_id: str) -> str:
+    """그 요청의 추적의 ID 를 정하고, 머리글과 본문이 어긋나면 경고 한 줄을 그 요청의 첫 줄로 남긴다."""
+    trace_id, warning = resolve_trace_id(request.headers.get("x-request-id"), body_request_id)
+    if warning is not None:
+        write_server_log(trace_id, warning, "warning")   # 서버 로그에만 — Redis 를 기다리거나 전송의 줄을 늘리지 않게
+    return trace_id
+
+
 class RewriteIn(BaseModel):
     model_config = ConfigDict(extra="forbid")   # 계약 밖 필드 거부 — D2 입력 계약 강제
 
-    request_id: str = Field(min_length=1, max_length=64)   # backend가 발행 (로그 규약)
+    request_id: str = Field(min_length=1, max_length=64)   # 옛 backend 호환 — 추적의 ID 는 머리글이 정본
     query: str = Field(min_length=1, max_length=300)
 
 
 @router.post("/rewrite", response_model=SuccessEnvelope)
 async def post_rewrite(body: RewriteIn, request: Request):
+    trace_id = trace_id_of(request, body.request_id)
     state = request.app.state
     started = time.monotonic()
 
@@ -36,25 +46,25 @@ async def post_rewrite(body: RewriteIn, request: Request):
 
     try:
         result = await rewrite.run(
-            body.request_id, body.query,
+            trace_id, body.query,
             client=state.client, sem=state.sem,
             model=state.model, timeout=state.rewrite_timeout,
         )
-        await log(body.request_id, f"rewrite ok {elapsed_ms()}ms")   # 성공도 기록 (규약)
+        await log(trace_id, f"rewrite ok {elapsed_ms()}ms")   # 성공도 기록 (규약)
         return ok(result.model_dump())
     except rewrite.Busy:
-        await log(body.request_id, "rewrite rejected: busy", "warning")
+        await log(trace_id, "rewrite rejected: busy", "warning")
         return JSONResponse(fail("busy", retry_after=2), status_code=503,
                             headers={"Retry-After": "2"})
     except rewrite.Timeout:
-        await log(body.request_id, f"rewrite timeout {elapsed_ms()}ms", "error")
+        await log(trace_id, f"rewrite timeout {elapsed_ms()}ms", "error")
         return JSONResponse(fail("upstream_timeout"), status_code=503)
     except rewrite.Upstream as upstream_error:
-        await log(body.request_id, f"rewrite upstream error: {str(upstream_error)[:200]}", "error")
+        await log(trace_id, f"rewrite upstream error: {str(upstream_error)[:200]}", "error")
         return JSONResponse(fail("upstream", detail=str(upstream_error)[:200]),
                             status_code=503)
     except SchemaViolation as violation:
-        await log(body.request_id, f"rewrite schema violation: {violation.last_error}", "error")
+        await log(trace_id, f"rewrite schema violation: {violation.last_error}", "error")
         return JSONResponse(fail("schema_violation", detail=violation.last_error),
                             status_code=422)
 
@@ -85,7 +95,7 @@ async def _client_disconnected(request: Request) -> None:
         await asyncio.sleep(DISCONNECT_POLL_S)
 
 
-async def chat_event_lines(body: ChatIn, state, request: Request):
+async def chat_event_lines(body: ChatIn, state, request: Request, trace_id: str):
     """이벤트 한 개 = JSON 한 줄. 대기·시작·오류를 로그로도 남긴다(대기 로그는 첫 순번만).
     상대(backend)가 연결을 끊으면 즉시 멈춘다 — 떠난 질문이 대기 자리·생성 슬롯을 쓰지 않게."""
     token_count = 0
@@ -94,7 +104,7 @@ async def chat_event_lines(body: ChatIn, state, request: Request):
     try:
         # aclosing — 이 제너레이터가 닫히면 대기 자리·생성 슬롯 반납도 즉시 실행된다
         async with aclosing(chat.events(
-            body.request_id, [m.model_dump() for m in body.messages],
+            trace_id, [m.model_dump() for m in body.messages],
             client=state.client, queue=state.chat_queue, model=state.model,
         )) as chat_events:
             next_event = None
@@ -104,7 +114,7 @@ async def chat_event_lines(body: ChatIn, state, request: Request):
                     await asyncio.wait({next_event, disconnected},
                                        return_when=asyncio.FIRST_COMPLETED)
                     if disconnected.done():      # 이벤트가 동시에 도착했어도 떠난 상대에겐 보내지 않는다
-                        await log(body.request_id, "chat client gone", "warning")
+                        await log(trace_id, "chat client gone", "warning")
                         return
                     try:
                         event = next_event.result()
@@ -113,16 +123,16 @@ async def chat_event_lines(body: ChatIn, state, request: Request):
                     kind = event["type"]
                     if kind == "queued" and not queued_logged:
                         queued_logged = True
-                        await log(body.request_id, f"chat queued position={event['position']}")
+                        await log(trace_id, f"chat queued position={event['position']}")
                     elif kind == "token":
                         token_count += 1
                     elif kind == "error":
-                        await log(body.request_id, f"chat error: {event['code']}",
+                        await log(trace_id, f"chat error: {event['code']}",
                                   "error" if event["code"] == "upstream" else "warning")
                     elif kind == "done":
-                        await log(body.request_id, f"chat ok tokens~{token_count}")
+                        await log(trace_id, f"chat ok tokens~{token_count}")
                     elif kind == "retry":
-                        await log(body.request_id, "chat handed off: draining", "warning")
+                        await log(trace_id, "chat handed off: draining", "warning")
                     yield json.dumps(event, ensure_ascii=False) + "\n"
             finally:
                 # 어떤 경로로 나가든(이탈·이 태스크의 취소·예외) 기다리던 이벤트 태스크를 먼저 끝낸다 —
@@ -150,13 +160,14 @@ async def post_chat(body: ChatIn, request: Request):
     """채팅 스트리밍 — 두 형식.
     Accept: application/x-ndjson → 이벤트 줄(queued·start·token·error·done), 포화면 줄을 세운다.
     그 외 → text/plain 청크(봉투 없음), 포화면 즉시 503 봉투(구 계약)."""
+    trace_id = trace_id_of(request, body.request_id)
     state = request.app.state
     if NDJSON in request.headers.get("accept", ""):
         return StreamingResponse(
-            chat_event_lines(body, state, request), media_type=NDJSON,
+            chat_event_lines(body, state, request, trace_id), media_type=NDJSON,
             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
     if state.sem.locked():
-        await log(body.request_id, "chat rejected: busy", "warning")
+        await log(trace_id, "chat rejected: busy", "warning")
         return JSONResponse(fail("busy", retry_after=2), status_code=503,
                             headers={"Retry-After": "2"})
 
@@ -164,14 +175,14 @@ async def post_chat(body: ChatIn, request: Request):
         count = 0
         try:
             async for token in chat.stream(
-                body.request_id, [m.model_dump() for m in body.messages],
+                trace_id, [m.model_dump() for m in body.messages],
                 client=state.client, sem=state.sem, model=state.model,
             ):
                 count += 1
                 yield token
-            await log(body.request_id, f"chat ok tokens~{count}")
+            await log(trace_id, f"chat ok tokens~{count}")
         except Exception as error:                       # 스트림 도중 오류 — 로그만 (연결은 끊김)
-            await log(body.request_id, f"chat stream error: {type(error).__name__}", "error")
+            await log(trace_id, f"chat stream error: {type(error).__name__}", "error")
 
     return StreamingResponse(token_stream(), media_type="text/plain; charset=utf-8")
 

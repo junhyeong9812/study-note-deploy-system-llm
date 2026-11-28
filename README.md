@@ -27,7 +27,7 @@ backend ──HTTP──▶ nginx :8000 ──▶ wrapper(blue 또는 green)   (
 | `GET /health` | Ollama 도달 + 모델 존재 확인. 봉투 없음(docker healthcheck 계약) | 200 | 503 |
 
 ```jsonc
-// POST /rewrite  요청 (request_id는 backend가 발행 — docs 로그 규약)
+// POST /rewrite  요청 (본문 request_id 는 옛 backend 호환 — 로그의 ID 는 머리글 X-Request-Id 가 정본, 아래 "로그와 요청 ID")
 { "request_id": "req-123", "query": "낙관적 락이랑 비관적 락 차이" }
 // 응답
 { "success": true, "data": {
@@ -62,6 +62,27 @@ curl -s localhost:8000/health                  # {"status":"ok",...} 이면 준�
 | `CHAT_QUEUE_HEARTBEAT_S` | 10 | 대기 중 `queued` 재전송 간격(프록시 무응답 타임아웃 방지) |
 | `REWRITE_TIMEOUT_S` | 5 | 요청 단위 총예산(재시도 포함) |
 | `LOG_REDIS_URL` | (비움) | 로그 중앙 큐. 비우면 stdout만 |
+
+## 로그와 요청 ID
+
+로그 한 줄은 `<추적의 ID>:<서버 이름>:<내용>` 이다. 추적의 ID 는 `/rewrite` · `/chat` 의 처음에 한 번 정하고, 그 요청의 모든 줄(재시도 줄 포함)에 같은 값을 쓴다. 꼴은 `[A-Za-z0-9_-]{1,64}` 를 문자열 전체로 본다(끝의 줄바꿈 · `:` · 공백 · 그 밖의 글자는 꼴이 틀림).
+
+1. 머리글 `X-Request-Id`(이름은 대소문자 무관)가 꼴에 맞으면 그 값.
+2. 아니면 본문 `request_id` 가 꼴에 맞을 때 본문의 값(머리글을 싣지 않는 옛 backend 호환).
+3. 둘 다 못 쓰면 16진수 소문자 32자를 새로 만든다. 빈 머리글은 "없음"이 아니라 "꼴이 틀림"이다.
+
+머리글과 본문이 어긋나면 그 요청의 첫 줄로 WARNING 한 줄을 남긴다(요청마다 한 번, ID 자리는 위에서 고른 값):
+
+```
+<추적의 ID>:llm-wrapper:request id mismatch: header=<ok|invalid|absent> body=<본문 값|invalid>
+```
+
+- `header=ok` 머리글이 꼴에 맞음 · `invalid` 있지만 꼴이 틀림 · `absent` 머리글 없음. `body=` 뒤는 본문이 꼴에 맞으면 그 값, 아니면 `invalid`.
+- 경고가 없는 경우는 둘뿐이다: 머리글이 꼴에 맞고 본문과 같을 때, 머리글이 없고 본문이 꼴에 맞을 때.
+- 경고 줄은 서버의 로그(stdout)에만 남는다 — 중앙 로그(Redis)에는 가지 않는다. 그 요청의 다른 줄은 지금처럼 추적의 ID 로 Redis 에 간다. 까닭: 경고가 Redis 를 기다리거나 전송의 줄을 늘리지 않게.
+- 꼴이 틀린 머리글 · 본문의 글자는 로그 어디에도 싣지 않는다. 본문의 검증(길이 1~64)은 그대로라서 꼴이 틀린 본문도 지금처럼 받는다.
+- 싣지 않는 것: 응답 머리글로 ID 를 돌려주지 않고(nginx 의 몫), Ollama 호출에도 싣지 않는다. `/health` · `/admin/drain` 의 로그는 고정 낱말 `health` · `drain` 그대로다.
+- **배포의 전제**: 통신 규약의 nginx 설정이 붙으면 이 서버 앞의 nginx 는 머리글이 없을 때 새 값을 늘 싣는다(지금의 `deploy/nginx` 는 아직 싣지 않는다). 그래서 llm 호출에 머리글을 싣는 backend 가 **먼저** 배포돼야 한다. 그 전에는 모든 요청에 `header=ok body=<backend 의 ID>` 경고가 남고, 로그의 ID 가 backend 의 로그와 달라진다.
 
 ## 테스트 / 문서
 

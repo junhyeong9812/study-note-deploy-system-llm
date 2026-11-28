@@ -227,7 +227,7 @@ def test_chat_events_stop_and_free_place_when_peer_leaves_while_waiting(monkeypa
         state = make_state(queue)
         lines = []
         async def consume():
-            async for line in api.chat_event_lines(chat_in(), state, FakeRequest(connected_polls=3)):
+            async for line in api.chat_event_lines(chat_in(), state, FakeRequest(connected_polls=3), "req-1"):
                 lines.append(json.loads(line))
         await asyncio.wait_for(consume(), timeout=2)           # heartbeat(10s)·대기 상한(60s) 전에 끝나야 한다
         waiting_after_leave = queue.waiting_count
@@ -261,7 +261,7 @@ def test_chat_events_stop_and_free_slot_when_peer_leaves_while_generating(monkey
         state = make_state(queue)
         lines = []
         async def consume():
-            async for line in api.chat_event_lines(chat_in(), state, FakeRequest(connected_polls=5)):
+            async for line in api.chat_event_lines(chat_in(), state, FakeRequest(connected_polls=5), "req-1"):
                 lines.append(json.loads(line))
         await asyncio.wait_for(consume(), timeout=2)
         await state.client.aclose()
