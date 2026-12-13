@@ -97,8 +97,10 @@ curl -s localhost:8000/health                  # {"status":"ok",...} 이면 준�
 
 ## 테스트 / 문서
 
-- 테스트: `cd wrapper && pip install -r requirements-dev.txt && pytest` — `src/app` ↔ `src/test` 미러, 28건
-- PR 검사: `main` 을 향한 PR 을 열거나 새로 push 하면 `.github/workflows/pr-check.yml` 이 `docker build --target test wrapper` 를 돈다 — 배포 때 ci-cd agent 가 도는 테스트와 같은 명령이다. 모든 PR 에서 돌고(경로 필터 없음), 같은 PR 의 새 push 는 앞선 실행을 취소한다. job 이름 `test` 가 `main` 보호 규칙의 필수 검사 이름이 되므로 바꾸면 규칙도 함께 바꾼다. 검사가 흔들려 빨강이면 그 실행의 "Re-run failed jobs" 로 다시 돌린다.
+- 테스트: `cd wrapper && pip install -r requirements-dev.txt && pytest` — `src/app` ↔ `src/test` 미러
+- PR 검사: `main` 을 향한 PR 을 열거나 새로 push 하거나 PR 의 대상 브랜치를 `main` 으로 바꾸면 `.github/workflows/pr-check.yml` 이 `docker build --target test wrapper` 를 돈다 — 배포 때 ci-cd agent 가 도는 테스트와 같은 명령이다. 모든 PR 에서 돌고(경로 필터 없음), 같은 PR 의 새 push 는 앞선 실행을 취소한다. job 이름 `test` 가 `main` 보호 규칙의 필수 검사 이름이 되므로 바꾸면 규칙도 함께 바꾼다. 검사가 흔들려 빨강이면 그 실행의 "Re-run failed jobs" 로 다시 돌린다.
+  - 한계: `pull_request` 는 PR 이 가져온 워크플로 파일로 돈다 — PR 이 `.github/workflows/` 를 바꿨으면 초록을 그대로 믿지 말고 그 변경을 사람이 읽는다(그 PR 이 검사 자체를 바꿨을 수 있다). 병합 뒤 서버의 배포 테스트가 같은 테스트를 다시 돌므로 깨진 코드가 배포되지는 않는다.
+  - 명령은 배포 때와 같지만 의존성은 러너에서 매번 새로 받는다(서버는 이미지 층의 캐시를 쓴다) — 위쪽 패키지가 바뀌어 빨강이면 다시 돌려도 같다(코드가 아니라 의존성의 판을 본다).
 - 설계 결정: `docs/design/wrapper-api.md` (D1~D9) · 검증 이연 항목: `docs/design/implementation-verification.md`
 - 트러블슈팅: `docs/troubleshooting/qwen3-thinking-runaway.md` — thinking 폭주로 전 요청 타임아웃 났던 건
 
