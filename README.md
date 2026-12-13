@@ -98,6 +98,7 @@ curl -s localhost:8000/health                  # {"status":"ok",...} 이면 준�
 ## 테스트 / 문서
 
 - 테스트: `cd wrapper && pip install -r requirements-dev.txt && pytest` — `src/app` ↔ `src/test` 미러, 28건
+- PR 검사: `main` 을 향한 PR 을 열거나 새로 push 하면 `.github/workflows/pr-check.yml` 이 `docker build --target test wrapper` 를 돈다 — 배포 때 ci-cd agent 가 도는 테스트와 같은 명령이다. 모든 PR 에서 돌고(경로 필터 없음), 같은 PR 의 새 push 는 앞선 실행을 취소한다. job 이름 `test` 가 `main` 보호 규칙의 필수 검사 이름이 되므로 바꾸면 규칙도 함께 바꾼다. 검사가 흔들려 빨강이면 그 실행의 "Re-run failed jobs" 로 다시 돌린다.
 - 설계 결정: `docs/design/wrapper-api.md` (D1~D9) · 검증 이연 항목: `docs/design/implementation-verification.md`
 - 트러블슈팅: `docs/troubleshooting/qwen3-thinking-runaway.md` — thinking 폭주로 전 요청 타임아웃 났던 건
 
