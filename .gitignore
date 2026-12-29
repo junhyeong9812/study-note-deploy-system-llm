@@ -8,3 +8,4 @@ __pycache__/
 
 # 활성 디렉토리 — 서버마다 다르고 ci-cd agent 가 바꾼다
 deploy/active/
+wrapper/test-result.xml
