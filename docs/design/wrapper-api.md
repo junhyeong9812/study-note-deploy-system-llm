@@ -64,6 +64,7 @@ wrapper/
 ```
 wrapper/
   pyproject.toml        # pytest 설정 (pythonpath=src, testpaths=src/test)
+  run_tests.py          # 테스트 실행기 — 기존 테스트와 새 test_incident_*.py 를 따로 돌린다 (Dockerfile 의 test 단계가 부른다)
   Dockerfile
   src/
     app/                # 코드 (패키지 — 절대 임포트 `from app...`)
