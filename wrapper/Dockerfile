@@ -7,9 +7,9 @@ COPY src ./src
 
 # 테스트 — 배포 전에 ci-cd agent 가 `docker build --target test` 로 실행한다 (실패하면 배포 안 함)
 FROM base AS test
-COPY requirements-dev.txt pyproject.toml ./
+COPY requirements-dev.txt pyproject.toml run_tests.py ./
 RUN pip install --no-cache-dir -r requirements-dev.txt
-RUN python -m pytest -q -p no:cacheprovider
+RUN python run_tests.py
 
 FROM base
 EXPOSE 8000
